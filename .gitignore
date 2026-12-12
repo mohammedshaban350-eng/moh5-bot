@@ -1,0 +1,5 @@
+moh5_watchlist.json
+moh5_run.log
+.env
+__pycache__/
+*.pyc

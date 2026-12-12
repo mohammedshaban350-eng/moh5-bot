@@ -1,0 +1,64 @@
+name: MOH5 Live Scanner
+
+on:
+  schedule:
+    # كل 6 ساعات: 00:05 / 06:05 / 12:05 / 18:05 UTC، وكل تشغيلة بتلف 5 ساعات و55 دقيقة
+    - cron: "5 0,6,12,18 * * *"
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "once = فحص واحد | live = حلقة | daily = بناء قائمة الفلتر"
+        type: choice
+        default: once
+        options: [once, live, daily]
+      minutes:
+        description: "مدة وضع live بالدقايق"
+        default: "30"
+      lookback_min:
+        description: "وضع once: أقدم شمعة سحب مقبولة (دقايق) — للاختبار"
+        default: "10"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: moh5-live
+  cancel-in-progress: false
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Run MOH5
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          PYTHONUNBUFFERED: "1"
+        run: |
+          if [ "${{ github.event_name }}" = "schedule" ]; then
+            python3 scan_moh5.py live --hours 5.9167
+          else
+            MODE="${{ inputs.mode }}"
+            if [ "$MODE" = "live" ]; then
+              python3 scan_moh5.py live --minutes "${{ inputs.minutes }}"
+            elif [ "$MODE" = "daily" ]; then
+              python3 scan_moh5.py daily --notify
+            else
+              python3 scan_moh5.py once --max-sweep-age-min "${{ inputs.lookback_min }}"
+            fi
+          fi
+
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: moh5-log-${{ github.run_id }}
+          path: |
+            moh5_run.log
+            moh5_watchlist.json
+          if-no-files-found: ignore
+          retention-days: 14
