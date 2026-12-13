@@ -4,11 +4,9 @@
 استراتيجية محمد 5 — دمج SMC-LSR مع استراتيجية محمد 4
 =====================================================
 
-المرحلة 1 — فلتر يومي (1D) بنفس شروط محمد 4 على آخر شمعة يومية مقفولة:
-  - صعودية: Close > Open
-  - Open <= أسفل جسم الشمعة السابقة
-  - Close > هاي الشمعة السابقة
-  - Low < لو الشمعة السابقة (سحب سيولة)
+المرحلة 1 — فلتر يومي (1D):
+  الوضع الافتراضي high: آخر شمعة يومية مقفولة صعودية و Close > هاي الشمعة السابقة
+  الوضع full4: شروط محمد 4 كاملة (فوق الهاي + Open تحت جسم السابقة + كسر اللو)
 
 المرحلة 2 — إعادة اختبار على 5 دقائق (LSR):
   - قمة بيفوت مؤكدة: 20 شمعة على الشمال + 20 شمعة على اليمين
@@ -129,8 +127,8 @@ def ema(values, period):
 
 
 # ---------------------------------------------------------------- daily filter
-def daily_check(symbol, now_ms):
-    """شروط محمد 4 على آخر شمعة يومية مقفولة."""
+def daily_check(symbol, now_ms, mode="high"):
+    """فلتر الديلي: high = إغلاق فوق هاي السابقة (الافتراضي) | full4 = شروط محمد 4 كاملة."""
     try:
         rows = closed_only(get_klines(symbol, "1d", 5), now_ms)
         if len(rows) < 2:
@@ -145,7 +143,12 @@ def daily_check(symbol, now_ms):
         open_below_body = o <= min(po, pc)
         close_above_high = c > ph
         swept_low = l < pl
-        if not (bullish and open_below_body and close_above_high and swept_low):
+
+        if mode == "full4":
+            ok = bullish and open_below_body and close_above_high and swept_low
+        else:
+            ok = bullish and close_above_high
+        if not ok:
             return None
 
         candle_date = datetime.fromtimestamp(int(last[0]) / 1000, tz=timezone.utc).strftime("%Y-%m-%d")
@@ -158,22 +161,24 @@ def daily_check(symbol, now_ms):
             "prev_body_bottom": min(po, pc),
             "change_pct": round(((c - o) / o) * 100, 2),
             "quote_volume": fnum(last[7]),
+            "swept_prev_low": swept_low,
+            "open_below_body": open_below_body,
         }
     except Exception as e:
         log(f"WARN daily {symbol}: {e}")
         return None
 
 
-def build_watchlist(symbols=None):
+def build_watchlist(symbols=None, mode="high"):
     now_ms = int(time.time() * 1000)
     if symbols is None:
         symbols = get_symbols()
-    log(f"DAILY_SCAN_START symbols={len(symbols)}")
+    log(f"DAILY_SCAN_START symbols={len(symbols)} mode={mode}")
 
     items = []
     done = 0
     with ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
-        futures = {pool.submit(daily_check, s, now_ms): s for s in symbols}
+        futures = {pool.submit(daily_check, s, now_ms, mode): s for s in symbols}
         for fut in as_completed(futures):
             done += 1
             res = fut.result()
@@ -188,6 +193,7 @@ def build_watchlist(symbols=None):
     data = {
         "generated_at_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "candle_date": candle_date,
+        "mode": mode,
         "count": len(items),
         "symbols": items,
     }
@@ -393,7 +399,7 @@ def build_alert(m, btc):
 
 # ---------------------------------------------------------------- commands
 def cmd_daily(args):
-    data = build_watchlist()
+    data = build_watchlist(mode=args.daily_mode)
     if args.notify:
         token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
         chat_id = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
@@ -413,16 +419,20 @@ def cmd_daily(args):
     return 0
 
 
-def ensure_watchlist(force=False):
+def ensure_watchlist(force=False, mode="high"):
     data = None if force else load_watchlist()
     today_utc = datetime.now(timezone.utc).date().isoformat()
     if data:
         gen = str(data.get("generated_at_utc", ""))[:10]
-        if gen == today_utc:
-            log(f"WATCHLIST_CACHED count={data.get('count', 0)} candle={data.get('candle_date')}")
+        cached_mode = str(data.get("mode", "high"))
+        if gen == today_utc and cached_mode == mode:
+            log(f"WATCHLIST_CACHED count={data.get('count', 0)} candle={data.get('candle_date')} mode={mode}")
             return data
-        log("WATCHLIST_STALE → rebuilding")
-    return build_watchlist()
+        if cached_mode != mode:
+            log(f"WATCHLIST mode changed {cached_mode} → {mode}")
+        else:
+            log("WATCHLIST_STALE → rebuilding")
+    return build_watchlist(mode=mode)
 
 
 def scan_tick(watch, btc, args, token, chat_id, seen, stats):
@@ -465,7 +475,7 @@ def scan_tick(watch, btc, args, token, chat_id, seen, stats):
 
 
 def cmd_once(args):
-    watch = ensure_watchlist(force=args.refresh)
+    watch = ensure_watchlist(force=args.refresh, mode=args.daily_mode)
     btc = btc_view()
     log("BTC " + btc_line(btc))
     token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
@@ -481,7 +491,7 @@ def cmd_live(args):
     end_ts = time.time() + duration_min * 60
     log(f"LIVE_START minutes={duration_min} btc_filter={'ON' if BTC_FILTER else 'OFF'}")
 
-    watch = ensure_watchlist(force=args.refresh)
+    watch = ensure_watchlist(force=args.refresh, mode=args.daily_mode)
     seen = set()
     stats = {"alerts": 0, "ticks": 0}
     token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
@@ -493,7 +503,7 @@ def cmd_live(args):
         gen_day = str(watch.get("generated_at_utc", ""))[:10]
         if gen_day != now_day:
             log("LIVE day changed → rebuild watchlist")
-            watch = build_watchlist()
+            watch = build_watchlist(mode=args.daily_mode)
             seen.clear()
 
         btc = btc_view()
@@ -522,10 +532,12 @@ def main():
 
     pd = sub.add_parser("daily", help="بناء قائمة فلتر الديلي")
     pd.add_argument("--notify", action="store_true")
+    pd.add_argument("--daily-mode", choices=["high", "full4"], default="high")
 
     po = sub.add_parser("once", help="فحص واحد على 5m")
     po.add_argument("--no-telegram", action="store_true")
     po.add_argument("--refresh", action="store_true")
+    po.add_argument("--daily-mode", choices=["high", "full4"], default="high")
     po.add_argument("--max-sweep-age-min", type=int, default=MAX_SWEEP_AGE_MIN)
     po.add_argument("--pivot-left", type=int, default=PIVOT_LEFT)
     po.add_argument("--pivot-right", type=int, default=PIVOT_RIGHT)
@@ -535,6 +547,7 @@ def main():
     pl.add_argument("--hours", type=float, default=5.7)
     pl.add_argument("--no-telegram", action="store_true")
     pl.add_argument("--refresh", action="store_true")
+    pl.add_argument("--daily-mode", choices=["high", "full4"], default="high")
     pl.add_argument("--max-sweep-age-min", type=int, default=MAX_SWEEP_AGE_MIN)
     pl.add_argument("--pivot-left", type=int, default=PIVOT_LEFT)
     pl.add_argument("--pivot-right", type=int, default=PIVOT_RIGHT)
