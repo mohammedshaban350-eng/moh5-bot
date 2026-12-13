@@ -14,6 +14,7 @@
   - القاع اللي كوّن القمة = آخر Swing Low (20/20) بين القمة السابقة والقمة الجديدة
   - بعد القمة، السعر يرجع للقاع ويكسره بالذيل: Low < القاع
   - الذيل السفلي >= 2/3 من طول الشمعة، والإغلاق يرجع فوق القاع
+  - فلاتر SMC: القاع المسحوب قريب (<= 2%) + كسر سطحي (<= 0.6%) + جسم الشمعة فوق القاع
 
 التنبيه: رسالة تليجرام منفصلة لكل عملة لحظة إغلاق شمعة السحب.
 + فيو البيتكوين في كل تنبيه.
@@ -56,6 +57,11 @@ KLINE_5M_LIMIT = 500
 
 BTC_FILTER = os.environ.get("MOH5_BTC_FILTER", "off").strip().lower() in ("1", "on", "true", "yes")
 MIN_SCORE = int(os.environ.get("MOH5_MIN_SCORE", "0") or 0)  # أقل تقييم فني مقبول للتنبيه
+
+# --- فلاتر SMC / سحب السيولة ---
+MAX_ORIGIN_DIST_PCT = float(os.environ.get("MOH5_MAX_ORIGIN_DIST_PCT", "2.0"))   # القاع لازم يكون قريب من السعر
+MAX_SWEEP_DEPTH_PCT = float(os.environ.get("MOH5_MAX_SWEEP_DEPTH_PCT", "0.6"))   # كسر عميق = انهيار مش سحب سيولة
+REQUIRE_BULLISH_SWEEP = os.environ.get("MOH5_REQUIRE_BULLISH_SWEEP", "off").strip().lower() in ("1", "on", "true", "yes")
 
 
 # ---------------------------------------------------------------- helpers
@@ -326,8 +332,10 @@ def find_pivots(highs, lows, left, right):
     return ph, pl
 
 
-def scan_live_symbol(item, now_ms, max_age_min, pivot_left, pivot_right):
+def scan_live_symbol(item, now_ms, max_age_min, pivot_left, pivot_right, max_origin_dist_pct=None, max_sweep_depth_pct=None):
     symbol = item["symbol"]
+    max_origin_dist_pct = MAX_ORIGIN_DIST_PCT if max_origin_dist_pct is None else max_origin_dist_pct
+    max_sweep_depth_pct = MAX_SWEEP_DEPTH_PCT if max_sweep_depth_pct is None else max_sweep_depth_pct
     try:
         rows = closed_only(get_klines(symbol, "5m", KLINE_5M_LIMIT), now_ms)
         if len(rows) < pivot_left + pivot_right + 5:
@@ -361,17 +369,40 @@ def scan_live_symbol(item, now_ms, max_age_min, pivot_left, pivot_right):
             origin_idx = min(seg, key=lambda x: lows[x])
         origin_low = lows[origin_idx]
 
+        # ندوّر من الأحدث للأقدم على آخر شمعة سحب تحقق شروط SMC كلها
         sweep_idx = None
-        for m in range(i + 1, len(rows)):
+        skip_reason = "no sweep"
+        for m in range(len(rows) - 1, i, -1):
             o, h, l, c = fnum(rows[m][1]), fnum(rows[m][2]), fnum(rows[m][3]), fnum(rows[m][4])
             rng = h - l
             if rng <= 0:
                 continue
             wick = min(o, c) - l
-            if l < origin_low and (wick / rng) >= WICK_RATIO and c > origin_low:
-                sweep_idx = m
+            if not (l < origin_low and (wick / rng) >= WICK_RATIO and c > origin_low):
+                continue
+
+            origin_dist_pct = ((c - origin_low) / origin_low) * 100 if origin_low > 0 else 999.0
+            sweep_depth_pct = ((origin_low - l) / origin_low) * 100 if origin_low > 0 else 999.0
+
+            if origin_dist_pct > max_origin_dist_pct:
+                skip_reason = f"origin far {origin_dist_pct:.2f}%"
+                continue
+            if sweep_depth_pct > max_sweep_depth_pct:
+                skip_reason = f"sweep too deep {sweep_depth_pct:.2f}%"
+                continue
+            if min(o, c) <= origin_low:
+                skip_reason = "body below origin low"
+                continue
+            if REQUIRE_BULLISH_SWEEP and c <= o:
+                skip_reason = "sweep not bullish"
+                continue
+
+            sweep_idx = m
+            break
 
         if sweep_idx is None:
+            if skip_reason != "no sweep":
+                log(f"SKIP {symbol} {skip_reason}")
             return None
 
         sweep_age_min = (now_ms - int(rows[sweep_idx][6])) / 60000.0
@@ -382,6 +413,8 @@ def scan_live_symbol(item, now_ms, max_age_min, pivot_left, pivot_right):
         o, h, l, c = fnum(k[1]), fnum(k[2]), fnum(k[3]), fnum(k[4])
         rng = h - l
         wick_ratio = ((min(o, c) - l) / rng) if rng > 0 else 0.0
+        origin_dist_pct = ((c - origin_low) / origin_low) * 100 if origin_low > 0 else 0.0
+        sweep_depth_pct = ((origin_low - l) / origin_low) * 100 if origin_low > 0 else 0.0
 
         # خطة 5m مبنية على بنية الشارت: ستوب تحت الذيل، والهدف الأول القمة
         plan = make_plan_5m(c, l, origin_low, highs[i])
@@ -401,6 +434,8 @@ def scan_live_symbol(item, now_ms, max_age_min, pivot_left, pivot_right):
             "low": l,
             "close": c,
             "wick_ratio": round(wick_ratio * 100, 1),
+            "origin_dist_pct": round(origin_dist_pct, 2),
+            "sweep_depth_pct": round(sweep_depth_pct, 2),
             "drop_from_pivot_pct": round(((highs[i] - c) / highs[i]) * 100, 2) if highs[i] else 0.0,
             "quote_volume": fnum(k[7]),
             "ta_score": item.get("ta_score", 0),
@@ -503,6 +538,8 @@ def build_alert(m, btc):
         f"🩸 القاع اللي كوّنها: {m['origin_low']:g} @ {m['origin_time_utc']}",
         f"🕯 شمعة السحب: O {m['open']:g} | H {m['high']:g} | L {m['low']:g} | C {m['close']:g}",
         f"📏 الذيل السفلي: {m['wick_ratio']:.0f}% من الشمعة (الشرط ≥ 67%)",
+        f"💧 سحب سيولة: كسر القاع {m.get('sweep_depth_pct', 0):.2f}% فقط (سحب سطحي)",
+        f"📌 القاع على بعد {m.get('origin_dist_pct', 0):.2f}% من السعر (قاع قريب)",
         f"📉 نزول من القمة: {m['drop_from_pivot_pct']:.2f}%",
     ]
     if p:
@@ -585,7 +622,9 @@ def scan_tick(watch, btc, args, token, chat_id, seen, stats):
     with ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
         futures = {
             pool.submit(scan_live_symbol, it, now_ms, args.max_sweep_age_min,
-                        args.pivot_left, args.pivot_right): it["symbol"]
+                        args.pivot_left, args.pivot_right,
+                        getattr(args, "max_origin_dist_pct", MAX_ORIGIN_DIST_PCT),
+                        getattr(args, "max_sweep_depth_pct", MAX_SWEEP_DEPTH_PCT)): it["symbol"]
             for it in items
         }
         for fut in as_completed(futures):
@@ -687,6 +726,8 @@ def main():
     po.add_argument("--pivot-left", type=int, default=PIVOT_LEFT)
     po.add_argument("--pivot-right", type=int, default=PIVOT_RIGHT)
     po.add_argument("--min-score", type=int, default=MIN_SCORE)
+    po.add_argument("--max-origin-dist-pct", type=float, default=MAX_ORIGIN_DIST_PCT)
+    po.add_argument("--max-sweep-depth-pct", type=float, default=MAX_SWEEP_DEPTH_PCT)
 
     pl = sub.add_parser("live", help="حلقة كل 5 دقايق")
     pl.add_argument("--minutes", type=int, default=0)
@@ -698,6 +739,8 @@ def main():
     pl.add_argument("--pivot-left", type=int, default=PIVOT_LEFT)
     pl.add_argument("--pivot-right", type=int, default=PIVOT_RIGHT)
     pl.add_argument("--min-score", type=int, default=MIN_SCORE)
+    pl.add_argument("--max-origin-dist-pct", type=float, default=MAX_ORIGIN_DIST_PCT)
+    pl.add_argument("--max-sweep-depth-pct", type=float, default=MAX_SWEEP_DEPTH_PCT)
 
     args = p.parse_args()
     if args.cmd == "daily":
