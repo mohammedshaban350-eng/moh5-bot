@@ -17,6 +17,9 @@ on:
       lookback_min:
         description: "وضع once: أقدم شمعة سحب مقبولة (دقايق) — للاختبار"
         default: "10"
+      min_score:
+        description: "أقل تقييم فني للتنبيه (0 = بدون فلترة)"
+        default: "0"
 
 permissions:
   contents: read
@@ -37,6 +40,7 @@ jobs:
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          MOH5_MIN_SCORE: ${{ inputs.min_score || '0' }}
           PYTHONUNBUFFERED: "1"
         run: |
           if [ "${{ github.event_name }}" = "schedule" ]; then

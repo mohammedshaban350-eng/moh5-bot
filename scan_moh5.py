@@ -33,6 +33,8 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta, timezone
 
+import ta
+
 try:
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     sys.stderr.reconfigure(encoding="utf-8", errors="replace")
@@ -53,6 +55,7 @@ MAX_PIVOT_AGE_MIN = 24 * 60     # القمة لازم تكون خلال آخر 2
 KLINE_5M_LIMIT = 500
 
 BTC_FILTER = os.environ.get("MOH5_BTC_FILTER", "off").strip().lower() in ("1", "on", "true", "yes")
+MIN_SCORE = int(os.environ.get("MOH5_MIN_SCORE", "0") or 0)  # أقل تقييم فني مقبول للتنبيه
 
 
 # ---------------------------------------------------------------- helpers
@@ -94,6 +97,7 @@ def get_symbols():
         if s.get("status") == "TRADING"
         and s.get("isSpotTradingAllowed") is True
         and s.get("quoteAsset") == "USDT"
+        and ta.is_plain_usdt(s["symbol"])
     ]
     return sorted(symbols)
 
@@ -169,6 +173,88 @@ def daily_check(symbol, now_ms, mode="high"):
         return None
 
 
+# ------------------------------------------------------------- تحليل فني / خطة
+def make_plan(entry, swing_low, atr_val):
+    """خطة تداول بسيطة: ستوب تحت القاع، هدف1/هدف2 بمضاعفات ATR مع R:R."""
+    if entry <= 0:
+        return {}
+    a = atr_val if atr_val > 0 else entry * 0.02
+    a = min(a, entry * 0.08)  # سقف 8% عشان الستوب ما يبقاش بعيد بشكل غير منطقي
+    stop = min(swing_low, entry - 1.0 * a) * 0.998 if swing_low > 0 else entry - 1.5 * a
+    if stop >= entry:
+        stop = entry - 1.5 * a
+    risk = entry - stop
+    tp1 = entry + 2.0 * a
+    tp2 = entry + 4.0 * a
+    rr = ((tp1 - entry) / risk) if risk > 0 else 0.0
+    return {
+        "entry": round(entry, 10),
+        "stop": round(stop, 10),
+        "tp1": round(tp1, 10),
+        "tp2": round(tp2, 10),
+        "rr": round(rr, 2),
+        "risk_pct": round((risk / entry) * 100, 2) if entry else 0.0,
+    }
+
+
+def make_plan_5m(entry, sweep_low, origin_low, pivot_high):
+    """خطة إشارة 5m: الستوب تحت ذيل شمعة السحب، والهدف الأول القمة السابقة."""
+    if entry <= 0:
+        return {}
+    stop = min(sweep_low, origin_low) * 0.997
+    if stop >= entry:
+        stop = entry * 0.985
+    risk = entry - stop
+    tp1 = pivot_high if pivot_high > entry * 1.005 else entry + 2.0 * risk
+    tp2 = entry + 2.0 * (tp1 - entry)
+    rr = ((tp1 - entry) / risk) if risk > 0 else 0.0
+    return {
+        "entry": round(entry, 10),
+        "stop": round(stop, 10),
+        "tp1": round(tp1, 10),
+        "tp2": round(tp2, 10),
+        "rr": round(rr, 2),
+        "risk_pct": round((risk / entry) * 100, 2) if entry else 0.0,
+    }
+
+
+def enrich_daily(item, now_ms=None):
+    """تقييم فني (0-100) + أولوية + دخول/ستوب/أهداف لكل عملة في قائمة الديلي."""
+    now_ms = now_ms or int(time.time() * 1000)
+    symbol = item["symbol"]
+    item.setdefault("ta_score", 0)
+    item.setdefault("ta_stars", "")
+    item.setdefault("ta_priority", "-")
+    item.setdefault("ta_reasons", "")
+    try:
+        daily = closed_only(get_klines(symbol, "1d", 210), now_ms)
+        h1 = closed_only(get_klines(symbol, "1h", 210), now_ms)
+        info = ta.technical_score(daily, h1)
+        if not info:
+            return item
+        plan = make_plan(
+            fnum(daily[-1][4]), fnum(daily[-1][3]), info.get("atr", 0.0)
+        )
+        item.update(
+            {
+                "ta_score": info["score"],
+                "ta_stars": info["stars"],
+                "ta_priority": info["priority"],
+                "ta_reasons": " | ".join(info["reasons"][:4]),
+                "rsi": info["rsi"],
+                "atr": round(info["atr"], 10),
+                "atr_pct": info["atr_pct"],
+                "ema20": round(info["ema20"], 10),
+                "ema50": round(info["ema50"], 10),
+                "h1_trend": info["h1_trend"],
+            }
+        )
+        item.update(plan)
+    except Exception as e:
+        log(f"WARN ta {symbol}: {e}")
+    return item
+
+
 def build_watchlist(symbols=None, mode="high"):
     now_ms = int(time.time() * 1000)
     if symbols is None:
@@ -187,10 +273,17 @@ def build_watchlist(symbols=None, mode="high"):
             if done % 100 == 0:
                 log(f"DAILY_PROGRESS {done}/{len(symbols)} passed={len(items)}")
 
-    items.sort(key=lambda x: x["quote_volume"], reverse=True)
+    log(f"DAILY_PASSED count={len(items)} → تحليل فني وأولويات")
+    with ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
+        list(pool.map(lambda it: enrich_daily(it, now_ms), items))
+
+    items.sort(
+        key=lambda x: (x.get("ta_score", 0), x["quote_volume"]), reverse=True
+    )
     candle_date = items[0]["candle_date"] if items else ""
 
     data = {
+        "schema": 2,
         "generated_at_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "candle_date": candle_date,
         "mode": mode,
@@ -201,7 +294,11 @@ def build_watchlist(symbols=None, mode="high"):
         json.dump(data, f, ensure_ascii=False, indent=2)
     log(f"WATCHLIST_SAVED count={len(items)} candle={candle_date} file={WATCH_FILE}")
     for it in items[:30]:
-        log(f"WATCH: {it['symbol']} close={it['close']:g} prevHigh={it['prev_high']:g} chg={it['change_pct']:+.2f}%")
+        log(
+            f"WATCH: {it['symbol']} close={it['close']:g} prevHigh={it['prev_high']:g} "
+            f"chg={it['change_pct']:+.2f}% score={it.get('ta_score',0)} "
+            f"entry={it.get('entry',0):g} stop={it.get('stop',0):g}"
+        )
     return data
 
 
@@ -286,6 +383,9 @@ def scan_live_symbol(item, now_ms, max_age_min, pivot_left, pivot_right):
         rng = h - l
         wick_ratio = ((min(o, c) - l) / rng) if rng > 0 else 0.0
 
+        # خطة 5m مبنية على بنية الشارت: ستوب تحت الذيل، والهدف الأول القمة
+        plan = make_plan_5m(c, l, origin_low, highs[i])
+
         return {
             "symbol": symbol,
             "interval": "5m",
@@ -303,6 +403,11 @@ def scan_live_symbol(item, now_ms, max_age_min, pivot_left, pivot_right):
             "wick_ratio": round(wick_ratio * 100, 1),
             "drop_from_pivot_pct": round(((highs[i] - c) / highs[i]) * 100, 2) if highs[i] else 0.0,
             "quote_volume": fnum(k[7]),
+            "ta_score": item.get("ta_score", 0),
+            "ta_stars": item.get("ta_stars", ""),
+            "ta_priority": item.get("ta_priority", "-"),
+            "ta_reasons": item.get("ta_reasons", ""),
+            "plan": plan,
             "daily": item,
         }
     except Exception as e:
@@ -378,11 +483,20 @@ def send_telegram(token, chat_id, text):
 
 def build_alert(m, btc):
     d = m["daily"]
+    p = m.get("plan") or {}
     link = f"https://www.tradingview.com/chart/?symbol=BINANCE:{m['symbol']}"
+    price = ta.fmt_price
+    score = m.get("ta_score", 0)
+    stars = m.get("ta_stars", "")
+    reasons = m.get("ta_reasons", "") or "إشارات محدودة"
+
     lines = [
-        "🚨 محمد 5 — إشارة إعادة اختبار",
+        "🚨 محمد 5 — إعادة اختبار 5m",
         f"🪙 {m['symbol']}  ({m['close']:g}$)",
-        f"⏱ 5m | {m['sweep_time_utc']} UTC",
+        f"⏱ شمعة السحب: {m['sweep_time_utc']} UTC",
+        "──────────────",
+        f"⭐ الأولوية: {m.get('ta_priority','-')} {stars} | التقييم الفني {score}/100",
+        f"🧠 {reasons}",
         "──────────────",
         f"✅ فلتر الديلي ({d['candle_date']}): قفل {d['close']:g} فوق هاي {d['prev_high']:g}",
         f"📈 القمة: {m['pivot_high']:g} @ {m['pivot_time_utc']}",
@@ -390,6 +504,17 @@ def build_alert(m, btc):
         f"🕯 شمعة السحب: O {m['open']:g} | H {m['high']:g} | L {m['low']:g} | C {m['close']:g}",
         f"📏 الذيل السفلي: {m['wick_ratio']:.0f}% من الشمعة (الشرط ≥ 67%)",
         f"📉 نزول من القمة: {m['drop_from_pivot_pct']:.2f}%",
+    ]
+    if p:
+        lines += [
+            "──────────────",
+            f"🎯 دخول: {price(p.get('entry'))}",
+            f"🛑 ستوب: {price(p.get('stop'))}  (مخاطرة {p.get('risk_pct', 0):.2f}%)",
+            f"🥇 هدف1: {price(p.get('tp1'))}",
+            f"🥈 هدف2: {price(p.get('tp2'))}",
+            f"⚖️ R:R = 1:{p.get('rr', 0):.1f}",
+        ]
+    lines += [
         "──────────────",
         btc_line(btc),
         f"🔗 {link}",
@@ -405,13 +530,24 @@ def cmd_daily(args):
         chat_id = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
         if token and chat_id:
             top = data["symbols"][:20]
+            high = sum(1 for it in data["symbols"] if it.get("ta_score", 0) >= 70)
+            mid = sum(1 for it in data["symbols"] if 50 <= it.get("ta_score", 0) < 70)
             txt = [
-                "📋 محمد 5 — قائمة فلتر الديلي",
+                "📋 محمد 5 — قائمة فلتر الديلي (USDT فقط)",
                 f"📅 شمعة: {data['candle_date']} | العدد: {data['count']}",
+                f"⭐⭐⭐ أولوية عالية: {high} | ⭐⭐ متوسطة: {mid}",
                 "──────────────",
             ]
             for i, it in enumerate(top, 1):
-                txt.append(f"{i}) {it['symbol']} | {it['close']:g} | {it['change_pct']:+.2f}%")
+                txt.append(
+                    f"{i}) {it.get('ta_stars','')} {it['symbol']} | {it['close']:g} | "
+                    f"{it['change_pct']:+.2f}% | تقييم {it.get('ta_score',0)}"
+                )
+                if it.get("entry"):
+                    txt.append(
+                        f"   دخول {ta.fmt_price(it['entry'])} | ستوب {ta.fmt_price(it['stop'])} | "
+                        f"هدف1 {ta.fmt_price(it['tp1'])} | هدف2 {ta.fmt_price(it['tp2'])}"
+                    )
             if data["count"] > len(top):
                 txt.append(f"... +{data['count'] - len(top)} عملة")
             send_telegram(token, chat_id, "\n".join(txt))
@@ -425,10 +561,13 @@ def ensure_watchlist(force=False, mode="high"):
     if data:
         gen = str(data.get("generated_at_utc", ""))[:10]
         cached_mode = str(data.get("mode", "high"))
-        if gen == today_utc and cached_mode == mode:
+        has_ta = int(data.get("schema", 1) or 1) >= 2
+        if gen == today_utc and cached_mode == mode and has_ta:
             log(f"WATCHLIST_CACHED count={data.get('count', 0)} candle={data.get('candle_date')} mode={mode}")
             return data
-        if cached_mode != mode:
+        if not has_ta:
+            log("WATCHLIST schema upgrade → rebuild (TA layer)")
+        elif cached_mode != mode:
             log(f"WATCHLIST mode changed {cached_mode} → {mode}")
         else:
             log("WATCHLIST_STALE → rebuilding")
@@ -454,7 +593,13 @@ def scan_tick(watch, btc, args, token, chat_id, seen, stats):
             if res:
                 matches.append(res)
 
-    matches.sort(key=lambda m: m["quote_volume"], reverse=True)
+    matches.sort(key=lambda m: (m.get("ta_score", 0), m["quote_volume"]), reverse=True)
+    min_score = int(getattr(args, "min_score", 0) or 0)
+    if min_score > 0:
+        before = len(matches)
+        matches = [m for m in matches if m.get("ta_score", 0) >= min_score]
+        if before != len(matches):
+            log(f"SCORE_FILTER min={min_score} dropped={before - len(matches)}")
     log(f"TICK scanned={len(items)} matches={len(matches)}")
 
     for m in matches:
@@ -465,7 +610,7 @@ def scan_tick(watch, btc, args, token, chat_id, seen, stats):
         stats["alerts"] += 1
         msg = build_alert(m, btc)
         print("ALERT:\n" + msg, flush=True)
-        log(f"ALERT {m['symbol']} wick={m['wick_ratio']}% origin={m['origin_low']:g}")
+        log(f"ALERT {m['symbol']} score={m.get('ta_score',0)} wick={m['wick_ratio']}% origin={m['origin_low']:g}")
         if token and chat_id and not args.no_telegram:
             try:
                 send_telegram(token, chat_id, msg)
@@ -541,6 +686,7 @@ def main():
     po.add_argument("--max-sweep-age-min", type=int, default=MAX_SWEEP_AGE_MIN)
     po.add_argument("--pivot-left", type=int, default=PIVOT_LEFT)
     po.add_argument("--pivot-right", type=int, default=PIVOT_RIGHT)
+    po.add_argument("--min-score", type=int, default=MIN_SCORE)
 
     pl = sub.add_parser("live", help="حلقة كل 5 دقايق")
     pl.add_argument("--minutes", type=int, default=0)
@@ -551,6 +697,7 @@ def main():
     pl.add_argument("--max-sweep-age-min", type=int, default=MAX_SWEEP_AGE_MIN)
     pl.add_argument("--pivot-left", type=int, default=PIVOT_LEFT)
     pl.add_argument("--pivot-right", type=int, default=PIVOT_RIGHT)
+    pl.add_argument("--min-score", type=int, default=MIN_SCORE)
 
     args = p.parse_args()
     if args.cmd == "daily":
